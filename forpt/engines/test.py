@@ -82,7 +82,11 @@ class TesterBase:
     def build_test_loader(self):
         test_dataset = build_dataset(self.cfg.data.test)
         if comm.get_world_size() > 1:
-            test_sampler = torch.utils.data.distributed.DistributedSampler(test_dataset)
+            # Every sample is tested exactly once: DistributedSampler would pad the
+            # dataset with duplicates to split it evenly across GPUs.
+            test_sampler = list(
+                range(comm.get_rank(), len(test_dataset), comm.get_world_size())
+            )
         else:
             test_sampler = None
         test_loader = torch.utils.data.DataLoader(
@@ -139,10 +143,8 @@ class SemSegSimpleTester(TesterBase):
                 self.cfg.data.num_classes,
                 self.cfg.data.ignore_index,
             )
-            if comm.get_world_size() > 1:
-                dist.all_reduce(intersection)
-                dist.all_reduce(union)
-                dist.all_reduce(target)
+            # GPUs may test different numbers of scenes, so the counts are summed
+            # across GPUs once, after the loop; the progress shows this GPU's scenes.
             intersection, union, target = (
                 intersection.cpu().numpy(),
                 union.cpu().numpy(),
@@ -175,14 +177,20 @@ class SemSegSimpleTester(TesterBase):
                 )
             )
 
-        iou_class = intersection_meter.sum / (union_meter.sum + 1e-10)
-        accuracy_class = intersection_meter.sum / (target_meter.sum + 1e-10)
+        sums = np.stack([intersection_meter.sum, union_meter.sum, target_meter.sum])
+        if comm.get_world_size() > 1:
+            sums = torch.from_numpy(sums).cuda()
+            dist.all_reduce(sums)
+            sums = sums.cpu().numpy()
+        intersection_sum, union_sum, target_sum = sums
+        iou_class = intersection_sum / (union_sum + 1e-10)
+        accuracy_class = intersection_sum / (target_sum + 1e-10)
         mIoU = np.mean(iou_class)
         mAcc = np.mean(accuracy_class)
-        allAcc = sum(intersection_meter.sum) / (sum(target_meter.sum) + 1e-10)
+        allAcc = sum(intersection_sum) / (sum(target_sum) + 1e-10)
 
         logger.info(
-            "Val result: mIoU/mAcc/allAcc {:.4f}/{:.4f}/{:.4f}".format(
+            "Test result: mIoU/mAcc/allAcc {:.4f}/{:.4f}/{:.4f}".format(
                 mIoU, mAcc, allAcc
             )
         )
@@ -196,7 +204,8 @@ class SemSegSimpleTester(TesterBase):
                 )
             )
         logger.info("<<<<<<<<<<<<<<<<< End Evaluation <<<<<<<<<<<<<<<<<")
-        if self.cfg.enable_wandb and comm.is_main_process():
+        # wandb runs only when testing at the end of training, not with tools/test.py
+        if self.cfg.enable_wandb and comm.is_main_process() and wandb.run is not None:
             log_dict = {
                 "test/mIoU": mIoU,
                 "test/mAcc": mAcc,
@@ -225,10 +234,8 @@ class ClsTesterSubmit(TesterBase):
         self.model.eval()
 
         class_names = self.cfg.data.names  # list indexed by class id
-        dataset = self.test_loader.dataset
 
-        predictions = []  # list of (sample_name, pred_class_name)
-        sample_idx = 0
+        predictions = []  # list of (tree_id, pred_class_name)
 
         for i, input_dict in enumerate(self.test_loader):
             for key in input_dict.keys():
@@ -240,10 +247,9 @@ class ClsTesterSubmit(TesterBase):
             preds = output_dict["cls_logits"].max(1)[1].cpu().numpy()
             batch_time.update(time.time() - end)
 
-            for pred in preds:
-                tree_id = input_dict["tree_id"].item()
+            # one tree ID per sample of the batch
+            for tree_id, pred in zip(input_dict["tree_id"].tolist(), preds):
                 predictions.append((tree_id, class_names[pred]))
-                sample_idx += 1
 
             logger.info(
                 "Test: [{}/{}] Batch {batch_time.val:.3f} ({batch_time.avg:.3f})".format(
@@ -255,9 +261,6 @@ class ClsTesterSubmit(TesterBase):
         if comm.get_world_size() > 1:
             all_predictions = comm.all_gather(predictions)
             predictions = [item for rank_preds in all_predictions for item in rank_preds]
-            # DistributedSampler pads the dataset to be evenly divisible across ranks;
-            # drop the duplicated tail entries introduced by that padding.
-            predictions = predictions[: len(dataset)]
 
         if not comm.is_main_process():
             return
@@ -359,13 +362,14 @@ class RegTesterSubmit(TesterBase):
             dist.all_reduce(sum_y2)
             dist.all_reduce(count)
             all_predictions = comm.all_gather(predictions)
-            # DistributedSampler pads the dataset to be evenly divisible; dedupe by
-            # sample_id since padding duplicates are identical predictions.
+            # each sample is tested on exactly one GPU; keyed by sample_id as a safeguard
             merged = {}
             for rank_preds in all_predictions:
                 for sample_id, pred, tgt, sp in rank_preds:
                     merged.setdefault(sample_id, (pred, tgt, sp))
-            predictions = [(sid, v[0], v[1], v[2]) for sid, v in merged.items()]
+            # rows in the order of the metadata CSV, as on a single GPU
+            order = [item[2] for item in dataset.data_list]  # sampleIDs
+            predictions = [(sid, *merged[sid]) for sid in order if sid in merged]
 
         n = count.item()
         mse = (sum_sq_err / count).item() if n > 0 else float("nan")
@@ -387,7 +391,7 @@ class RegTesterSubmit(TesterBase):
                     mse, rmse, mae, mbe, r2
                 )
             )
-            if self.cfg.enable_wandb:
+            if self.cfg.enable_wandb and wandb.run is not None:
                 wandb.log(
                     {
                         "test/MSE": mse,
@@ -419,7 +423,7 @@ class RegTesterSubmit(TesterBase):
         if has_reference:
             plot_path = self.plot_pred_vs_ref(predictions, rmse, mbe, r2, save_path)
             logger.info(f"Scatter plot saved to: {plot_path}")
-            if self.cfg.enable_wandb:
+            if self.cfg.enable_wandb and wandb.run is not None:
                 wandb.log({"test/pred_vs_ref": wandb.Image(plot_path)})
 
         logger.info("<<<<<<<<<<<<<<<<< End Evaluation <<<<<<<<<<<<<<<<<")
@@ -502,3 +506,131 @@ class RegTesterSubmit(TesterBase):
     @staticmethod
     def collate_fn(batch):
         return collate_fn(batch)
+
+
+def _write_ply(path, fields):
+    """Write a binary little-endian ply with one vertex property per field."""
+    ply_types = {np.dtype("float32"): "float", np.dtype("int32"): "int"}
+    num_points = len(next(iter(fields.values())))
+    data = np.empty(num_points, dtype=[(k, v.dtype.newbyteorder("<")) for k, v in fields.items()])
+    for k, v in fields.items():
+        data[k] = v
+    header = ["ply", "format binary_little_endian 1.0", f"element vertex {num_points}"]
+    header += [f"property {ply_types[v.dtype]} {k}" for k, v in fields.items()]
+    header += ["end_header"]
+    with open(path, "wb") as f:
+        f.write(("\n".join(header) + "\n").encode())
+        f.write(data.tobytes())
+
+
+def evaluate_instance_segmentation(model, dataset, step, logger, save_path=None, eval_file=None):
+    """Segment every scene of ``dataset`` with ``model.inference`` and score it.
+
+    Scenes are split over the ranks and the statistics gathered, so every
+    rank returns the same metrics; the per-scene results of all ranks are
+    logged once the statistics are gathered. With ``save_path``, every scene is also
+    written to ``<save_path>/<scene>.ply`` (points, predictions, per-point
+    instance score and ground truth). With ``eval_file``, the overall and
+    per-scene metrics are written to that text file.
+    """
+    from forpt.metrics.instance import scene_statistics, summarize
+
+    net = model.module if hasattr(model, "module") else model
+    model.eval()
+    if save_path is not None:
+        make_dirs(save_path)
+    stats = []
+    indices = range(comm.get_rank(), len(dataset), comm.get_world_size())
+    for idx in indices:
+        data = dataset.prepare_test_data(idx)
+        name = data["name"]
+        coord = torch.as_tensor(data["coord"]).float().cuda()
+        segment = np.asarray(data["segment"]).reshape(-1)
+        instance = np.asarray(data["instance"]).reshape(-1)
+        start = time.time()
+        result = net.inference(coord, step)
+        torch.cuda.empty_cache()
+        stat = scene_statistics(
+            result["semantic"], result["instance"], result["instance_scores"], segment, instance
+        )
+        stats.append((name, stat, len(coord), time.time() - start))
+        if save_path is not None:
+            coord_np = coord.cpu().numpy().astype(np.float32)
+            _write_ply(
+                os.path.join(save_path, f"{name}.ply"),
+                dict(
+                    x=coord_np[:, 0],
+                    y=coord_np[:, 1],
+                    z=coord_np[:, 2],
+                    semantic_pred=result["semantic"].astype(np.int32),
+                    instance_pred=result["instance"].astype(np.int32),
+                    score=result["point_scores"].astype(np.float32),
+                    semantic_gt=segment.astype(np.int32),
+                    instance_gt=instance.astype(np.int32),
+                ),
+            )
+    stats = sorted(sum(comm.all_gather(stats), []), key=lambda s: s[0])
+    per_scene = []
+    for n, (name, stat, num_points, seconds) in enumerate(stats):
+        m = summarize([stat])
+        per_scene.append((name, num_points, m))
+        logger.info(
+            "[{}/{}] {} ({} points, {:.1f}s): mIoU {:.4f} F1 {:.4f} "
+            "Precision {:.4f} Recall {:.4f} mAP50 {:.4f}".format(
+                n + 1, len(stats), name, num_points, seconds,
+                m["mIoU"], m["F1"], m["Precision"], m["Recall"], m["mAP50"],
+            )
+        )
+    metrics = summarize([s[1] for s in stats])
+    if eval_file is not None and comm.is_main_process():
+        _write_evaluation(eval_file, metrics, per_scene, step)
+        logger.info(f"Metrics saved to {eval_file}")
+    return metrics
+
+
+def _write_evaluation(path, metrics, per_scene, step):
+    """Write the overall metrics and a table of per-scene metrics."""
+    make_dirs(os.path.dirname(path))
+    keys = list(metrics)
+    width = max(len(name) for name, _, _ in per_scene)
+    with open(path, "w") as f:
+        f.write(f"Instance segmentation: {len(per_scene)} scenes, cylinder step {step} m\n\n")
+        f.write("Overall\n")
+        for k in keys:
+            f.write(f"  {k:<12} {metrics[k]:.4f}\n")
+        f.write("\nPer scene\n")
+        f.write(f"{'scene':<{width}} {'points':>9} " + " ".join(f"{k:>10}" for k in keys) + "\n")
+        for name, num_points, m in per_scene:
+            f.write(f"{name:<{width}} {num_points:>9} " + " ".join(f"{m[k]:>10.4f}" for k in keys) + "\n")
+
+
+@TESTERS.register_module()
+class InsSegTester(TesterBase):
+    """Tree instance segmentation of whole plots with sliding cylinders.
+
+    Settings read from ``cfg.test``:
+        step (float): distance between neighbouring cylinder centres.
+        save_pred (bool): save a ply per plot under ``<save_path>/result``.
+    """
+
+    def __init__(self, cfg, model=None, test_loader=None, verbose=False):
+        self.step = cfg.test.get("step", 4.0)
+        self.save_pred = cfg.test.get("save_pred", True)
+        super().__init__(cfg, model, test_loader, verbose)
+
+    def build_test_loader(self):
+        # Plots are read one at a time from the dataset, see test().
+        return None
+
+    def test(self):
+        logger = get_root_logger()
+        logger.info(">>>>>>>>>>>>>>>> Start Instance Segmentation Test >>>>>>>>>>>>>>>>")
+        dataset = build_dataset(self.cfg.data.test)
+        save_path = os.path.join(self.cfg.save_path, "result") if self.save_pred else None
+        eval_file = os.path.join(self.cfg.save_path, "evaluation_test.txt")
+        metrics = evaluate_instance_segmentation(self.model, dataset, self.step, logger, save_path, eval_file)
+        logger.info("Test result: " + " ".join(f"{k} {v:.4f}" for k, v in metrics.items()))
+        logger.info("<<<<<<<<<<<<<<<<< End Instance Segmentation Test <<<<<<<<<<<<<<<<<")
+        if self.cfg.enable_wandb and comm.is_main_process() and wandb.run is not None:
+            wandb.log({f"test/{k}": v for k, v in metrics.items()}, step=wandb.run.step)
+        return metrics
